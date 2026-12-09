@@ -1,177 +1,52 @@
-import { AppDataSource } from "../db";
-import { Address } from "../entities/Address";
-import { Network } from "../entities/Network";
-import IPCIDR from "ip-cidr";
-import { randomUUIDv7 } from "bun";
-import { filter } from "../utils";
-import { UserNetwork } from "../entities/UserNetwork";
-import { In, IsNull } from "typeorm"
-import { UserService } from "./user.service";
-
-const networkRepo = AppDataSource.getRepository(Network)
-const addressRepo = AppDataSource.getRepository(Address)
-const userNetworkRepo = AppDataSource.getRepository(UserNetwork)
-
+import { randomUUID } from 'node:crypto'
+import { isIPv4 } from 'node:net'
+import { AppDataSource, query, camel } from '../db'
+import { fail, id, requireGroup, scope, text } from '../utils'
+function addresses(range: string) {
+    const [ip, bits, extra] = range.split('/')
+    const prefix = Number(bits)
+    if (extra !== undefined || !isIPv4(ip) || !/^\d+$/.test(bits || '') || prefix < 20 || prefix > 30)
+        fail(400, 'IPV4_CIDR_20_TO_30_REQUIRED')
+    const n = ip.split('.').reduce((a, b) => a * 256 + Number(b), 0)
+    const size = 2 ** (32 - prefix)
+    if (n % size !== 0)
+        fail(400, 'CIDR_MUST_BE_NETWORK_ADDRESS')
+    return Array.from({ length: size - 2 }, (_, i) => [24, 16, 8, 0].map(b => ((n + i + 1) >>> b) & 255).join('.'))
+}
 export class NetworkService {
-    static async getNetworks(search: string, userId: number) {
-        const user = await UserService.getCurrentUser(userId)
-
-        let allowedNetworkIds: number[] = []
-
-        if (!user.isAdmin) {
-            const userNetworks = await userNetworkRepo.find({
-                select: {
-                    networkId: true
-                },
-                where: {
-                    userId: user.userId,
-                    deletedAt: IsNull()
-                }
-            })
-
-            allowedNetworkIds = userNetworks.map(x => x.networkId)
-
-            if (allowedNetworkIds.length === 0)
-                return []
-        }
-
-        const where = [
-            {
-                name: filter(search),
-                deletedAt: IsNull(),
-                location: {
-                    deletedAt: IsNull()
-                }
-            },
-            {
-                range: filter(search),
-                deletedAt: IsNull(),
-                location: {
-                    deletedAt: IsNull()
-                }
-            },
-            {
-                deletedAt: IsNull(),
-                location: {
-                    name: filter(search),
-                    deletedAt: IsNull()
-                }
+    static async list(userId: number, search = '') {
+        return (await query('SELECT n.*, g.name AS group_name FROM network n JOIN `group` g ON g.group_id=n.group_id WHERE n.deleted_at IS NULL AND ' + scope('n') + ' AND CONCAT_WS(" ",n.name,n.`range`,g.name) LIKE ? ORDER BY g.name,n.name', [userId, `%${search}%`])).map(camel)
+    }
+    static async get(id: number, userId: number) {
+        const [row] = await query('SELECT n.*,g.name AS group_name FROM network n JOIN `group` g ON g.group_id=n.group_id WHERE n.network_id=? AND n.deleted_at IS NULL AND ' + scope('n'), [id, userId])
+        if (!row)
+            fail(404, 'NOT_FOUND')
+        return camel(row)
+    }
+    static async create(body: any, userId: number) {
+        const groupId = id(body.groupId), name = text(body.name), range = text(body.range), ips = addresses(range)
+        await requireGroup(groupId, userId)
+        return AppDataSource.transaction(async (db) => {
+            await db.query('SELECT group_id FROM `group` WHERE group_id=? FOR UPDATE', [groupId])
+            const [existing] = await db.query('SELECT network_id FROM network WHERE group_id=? AND `range`=? AND deleted_at IS NULL', [groupId, range])
+            if (existing)
+                fail(409, 'NETWORK_EXISTS')
+            const result = await db.query('INSERT INTO network (group_id,name,`range`) VALUES (?,?,?)', [groupId, name, range])
+            for (let i = 0; i < ips.length; i += 250) {
+                const batch = ips.slice(i, i + 250)
+                await db.query('INSERT INTO address (network_id,value,token) VALUES ' + batch.map(() => '(?,?,?)').join(','), batch.flatMap(ip => [result.insertId, ip, randomUUID()]))
             }
-        ]
-
-        if (!user.isAdmin) {
-            for (const condition of where) {
-                Object.assign(condition, {
-                    networkId: In(allowedNetworkIds)
-                })
-            }
-        }
-
-        return await networkRepo.find({
-            select: {
-                networkId: true,
-                name: true,
-                range: true,
-                location: {
-                    locationId: true,
-                    name: true
-                },
-                createdAt: true,
-                updatedAt: true
-            },
-            where: where,
-            relations: {
-                location: true
-            }
+            return { networkId: result.insertId }
         })
     }
-
-    static async getNetworkById(id: number, userId: number) {
-        const user = await UserService.getCurrentUser(userId)
-
-        if (!user.isAdmin) {
-            const allowed = await userNetworkRepo.exists({
-                where: {
-                    userId: user.userId,
-                    networkId: id,
-                    deletedAt: IsNull()
-                }
-            })
-
-            if (!allowed)
-                throw new Error('NOT_FOUND')
-        }
-
-        const data = await networkRepo.findOne({
-            where: {
-                networkId: id,
-                deletedAt: IsNull(),
-                location: {
-                    deletedAt: IsNull()
-                }
-            }
-        })
-
-        if (data == null)
-            throw new Error('NOT_FOUND')
-
-        return data
+    static async update(networkId: number, body: any, userId: number) {
+        const old = await this.get(networkId, userId)
+        if ((body.range !== undefined && body.range !== old.range) || (body.groupId !== undefined && Number(body.groupId) !== old.groupId))
+            fail(400, 'NETWORK_RANGE_AND_GROUP_IMMUTABLE')
+        await query('UPDATE network SET name=? WHERE network_id=?', [text(body.name), networkId])
     }
-
-    static async createNetwork(model: Network, userId: number) {
-        await UserService.requireAdmin(userId)
-
-        if (!IPCIDR.isValidCIDR(model.range))
-            throw new Error("INVALID_CIDR_FORMAT")
-
-        const newNetwork = await networkRepo.save({
-            name: model.name,
-            locationId: model.locationId,
-            range: model.range
-        })
-
-        await this.generateNetworkAddresses(newNetwork.networkId, newNetwork.range)
-    }
-
-    static async generateNetworkAddresses(id: number, cidr: string) {
-        const arr = []
-        const ipRange = new IPCIDR(cidr)
-
-        const networkAddress = ipRange.start();
-        const broadcastAddress = ipRange.end();
-
-        for (let ip of ipRange.toArray() ?? []) {
-            if (ip !== networkAddress && ip !== broadcastAddress) {
-                arr.push({
-                    networkId: id,
-                    value: ip,
-                    online: false,
-                    verified: false,
-                    notifications: false,
-                    tracking: false,
-                    token: randomUUIDv7(),
-                    createdAt: new Date()
-                })
-            }
-        }
-        await addressRepo.save(arr)
-    }
-
-    static async updateNetwork(id: number, model: Network, userId: number) {
-        await UserService.requireAdmin(userId)
-
-        const data = await this.getNetworkById(id, userId)
-        data.name = model.name
-        data.range = model.range
-        data.updatedAt = new Date()
-        await networkRepo.save(data)
-    }
-
-    static async deleteNetwork(id: number, userId: number) {
-        await UserService.requireAdmin(userId)
-
-        const data = await this.getNetworkById(id, userId)
-        data.deletedAt = new Date()
-        await networkRepo.save(data)
+    static async delete(networkId: number, userId: number) {
+        await this.get(networkId, userId)
+        await query('UPDATE network SET deleted_at=UTC_TIMESTAMP() WHERE network_id=?', [networkId])
     }
 }

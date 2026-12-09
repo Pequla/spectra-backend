@@ -1,242 +1,83 @@
-import { In, IsNull } from "typeorm"
-import { AppDataSource } from "../db"
-import { Node } from "../entities/Node"
-import type { Request } from "express"
-import { Address } from "../entities/Address"
-import type { NodeModel } from "../models/node.model"
-import { NetworkService } from "./network.service"
-import { filter } from "../utils"
-import { UserService } from "./user.service"
-import { UserNetwork } from "../entities/UserNetwork"
-import { Network } from "../entities/Network"
-
-const nodeRepo = AppDataSource.getRepository(Node)
-const addressRepo = AppDataSource.getRepository(Address)
-const userNetworkRepo = AppDataSource.getRepository(UserNetwork)
-const networkRepo = AppDataSource.getRepository(Network)
-
+import { randomUUID } from 'node:crypto'
+import { query, camel, AppDataSource } from '../db'
+import { fail, id, scope, requireGroup, text, flag } from '../utils'
+import { VariableService } from './variable.service'
+import { IntegrationService } from './integration.service'
 export class NodeService {
-    static async getNodes(search: string, userId: number) {
-        const user = await UserService.getCurrentUser(userId)
-        let allowedNetworkIds: number[] = []
-
-        if (!user.isAdmin) {
-            const allocations = await userNetworkRepo.find({
-                select: {
-                    networkId: true
-                },
-                where: {
-                    userId: user.userId,
-                    deletedAt: IsNull()
-                }
-            })
-
-            allowedNetworkIds = allocations.map(x => x.networkId)
-
-            if (allowedNetworkIds.length === 0)
-                return []
-        }
-
-        const where = [
-                {
-                    name: filter(search),
-                    deletedAt: IsNull(),
-                    network: {
-                        deletedAt: IsNull()
-                    }
-                },
-                {
-                    deletedAt: IsNull(),
-                    network: {
-                        name: filter(search),
-                        deletedAt: IsNull()
-                    }
-                },
-                {
-                    deletedAt: IsNull(),
-                    network: {
-                        range: filter(search),
-                        deletedAt: IsNull()
-                    }
-                }
-        ]
-
-        if (!user.isAdmin) {
-            for (const condition of where) {
-                Object.assign(condition.network, {
-                    networkId: In(allowedNetworkIds)
-                })
-            }
-        }
-
-        return await nodeRepo.find({
-            select: {
-                nodeId: true,
-                name: true,
-                address: true,
-                lastReportAt: true,
-                network: {
-                    networkId: true,
-                    range: true,
-                    name: true,
-                    location: {
-                        locationId: true,
-                        name: true
-                    }
-                }
-            },
-            where: where,
-            relations: {
-                network: {
-                    location: true
-                }
-            }
-        })
+    static async list(userId: number, search = '') {
+        const v = await VariableService.all(), timeout = VariableService.number(v, 'node.timeout', 120)
+        return (await query('SELECT n.node_id,n.group_id,n.name,n.address,n.last_report_at,n.created_at,n.updated_at,g.name AS group_name FROM node n JOIN `group` g ON g.group_id=n.group_id WHERE n.deleted_at IS NULL AND ' + scope('n') + ' AND CONCAT_WS(" ",n.name,g.name,n.address) LIKE ? ORDER BY n.name', [userId, `%${search}%`])).map((r: any) => ({ ...camel(r), online: Boolean(r.last_report_at && Date.now() - new Date(r.last_report_at).getTime() <= timeout * 1000) }))
     }
-
-    static async getNodeById(id: number, userId: number) {
-        const data = await nodeRepo.findOne({
-            select: {
-                nodeId: true,
-                name: true,
-                address: true,
-                lastReportAt: true,
-                network: {
-                    networkId: true,
-                    range: true,
-                    name: true,
-                    location: {
-                        locationId: true,
-                        name: true
-                    }
-                }
-            },
-            where: {
-                nodeId: id,
-                deletedAt: IsNull(),
-                network: {
-                    deletedAt: IsNull()
-                }
-            },
-            relations: {
-                network: {
-                    location: true
-                }
-            }
-        })
-
-        if (data == null)
-            throw new Error('NOT_FOUND')
-
-        await NetworkService.getNetworkById(data.network.networkId, userId)
-
-        return data
+    static async get(nodeId: number, userId: number) {
+        const [r] = await query('SELECT n.* FROM node n WHERE n.node_id=? AND n.deleted_at IS NULL AND ' + scope('n'), [nodeId, userId])
+        if (!r)
+            fail(404, 'NOT_FOUND')
+        return camel(r)
     }
-
-    static async retrieveNodeByTokenAndRegisterActivity(req: Request) {
-        const node = await nodeRepo.findOne({
-            where: {
-                token: this.getTokenFromRequest(req),
-                deletedAt: IsNull(),
-                network: {
-                    deletedAt: IsNull()
-                }
-            }
-        })
-
-        if (node == null)
-            throw new Error('INVALID_NODE')
-
-        node.lastReportAt = new Date()
-        node.address = req.ip || req.socket.remoteAddress || 'localhost'
-        return await nodeRepo.save(node)
+    static async create(body: any, userId: number) {
+        const groupId = id(body.groupId), token = randomUUID()
+        await requireGroup(groupId, userId)
+        const r = await query('INSERT INTO node (group_id,name,token) VALUES (?,?,?)', [groupId, text(body.name), token])
+        return { nodeId: r.insertId, token }
     }
-
-    static async getNodeDataByToken(req: Request) {
-        const node = await this.retrieveNodeByTokenAndRegisterActivity(req)
-
-        // Generate addresses if network is empty
-        const count = await addressRepo.countBy({
-            networkId: node.networkId
-        })
-
-        if (count == 0) {
-            const network = await networkRepo.findOne({
-                where: {
-                    networkId: node.networkId,
-                    deletedAt: IsNull()
-                }
-            })
-
-            if (network == null)
-                throw new Error('NOT_FOUND')
-            await NetworkService.generateNetworkAddresses(node.networkId, network.range)
-        }
-
-        return await addressRepo.find({
-            select: {
-                addressId: true,
-                value: true,
-                mac: true,
-                token: true,
-                wol: true
-            },
-            where: {
-                networkId: node.networkId,
-                deletedAt: IsNull(),
-                network: {
-                    deletedAt: IsNull()
-                },
-                tracking: true
-            }
-        })
+    static async update(nodeId: number, userId: number, body: any) {
+        await this.get(nodeId, userId)
+        await query('UPDATE node SET name=? WHERE node_id=?', [text(body.name), nodeId])
     }
-
-    static async saveNodeDataByToken(req: Request) {
-        const node = await nodeRepo.findOne({
-            where: {
-                token: this.getTokenFromRequest(req),
-                deletedAt: IsNull(),
-                network: {
-                    deletedAt: IsNull()
-                }
+    static async delete(nodeId: number, userId: number) {
+        await this.get(nodeId, userId)
+        await query('UPDATE node SET deleted_at=UTC_TIMESTAMP() WHERE node_id=?', [nodeId])
+    }
+    static async byToken(token: string) {
+        if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(token))
+            fail(401, 'INVALID_NODE')
+        const [r] = await query('SELECT n.* FROM node n JOIN `group` g ON g.group_id=n.group_id WHERE n.token=? AND n.deleted_at IS NULL AND g.deleted_at IS NULL', [token])
+        if (!r)
+            fail(401, 'INVALID_NODE')
+        return r
+    }
+    static async heartbeat(token: string, ip: string) {
+        const n = await this.byToken(token)
+        await query('UPDATE node SET last_report_at=UTC_TIMESTAMP(),address=? WHERE node_id=?', [ip, n.node_id])
+        const v = await VariableService.all()
+        return { nodeId: n.node_id, groupId: n.group_id, config: { reportInterval: VariableService.number(v, 'node.report.interval', 60), scanInterval: VariableService.number(v, 'node.scan.interval', 300), trafficEnabled: v['traffic.capture.enabled'] === 'true', trafficInterval: VariableService.number(v, 'traffic.report.interval', 60) }, addresses: (await query('SELECT a.address_id,a.value,a.mac,a.wol FROM address a JOIN network n ON n.network_id=a.network_id WHERE n.group_id=? AND n.deleted_at IS NULL AND a.deleted_at IS NULL AND a.tracking=1', [n.group_id])).map(camel) }
+    }
+    static async report(token: string, body: any) {
+        const n = await this.byToken(token)
+        if (!Array.isArray(body.report) || body.report.length > 10000)
+            fail(400, 'INVALID_REPORT')
+        const v = await VariableService.all(), fresh = VariableService.number(v, 'node.scan.interval', 300) + VariableService.number(v, 'node.timeout', 120)
+        const transitions: {
+            addressId: number
+            label: string
+            online: boolean
+        }[] = []
+        await AppDataSource.transaction(async (db) => {
+            for (const item of [...body.report].sort((a, b) => Number(a.addressId) - Number(b.addressId))) {
+                const addressId = id(item.addressId), online = flag(item.alive)
+                const [a] = await db.query('SELECT a.address_id,a.notifications,a.label,a.value FROM address a JOIN network net ON net.network_id=a.network_id WHERE a.address_id=? AND net.group_id=? AND a.deleted_at IS NULL AND net.deleted_at IS NULL AND a.tracking=1 FOR UPDATE', [addressId, n.group_id])
+                if (!a)
+                    continue
+                const [before] = await db.query('SELECT MAX(o.online) AS online FROM address_observation o JOIN node nd ON nd.node_id=o.node_id WHERE o.address_id=? AND nd.group_id=? AND nd.deleted_at IS NULL AND o.observed_at>=DATE_SUB(UTC_TIMESTAMP(),INTERVAL ? SECOND)', [addressId, n.group_id, fresh])
+                const mac = typeof item.mac === 'string' && /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/i.test(item.mac) ? item.mac : null
+                await db.query('INSERT INTO address_observation (address_id,node_id,online,mac,observed_at) VALUES (?,?,?,?,UTC_TIMESTAMP()) ON DUPLICATE KEY UPDATE online=VALUES(online),mac=VALUES(mac),observed_at=VALUES(observed_at)', [addressId, n.node_id, online, mac])
+                const [s] = await db.query('SELECT MAX(o.online) AS online,MAX(o.observed_at) AS seen FROM address_observation o JOIN node n ON n.node_id=o.node_id WHERE o.address_id=? AND n.deleted_at IS NULL AND n.group_id=? AND o.observed_at>=DATE_SUB(UTC_TIMESTAMP(),INTERVAL ? SECOND)', [addressId, n.group_id, fresh])
+                await db.query('UPDATE address SET online=?,last_report_at=?,mac=COALESCE(?,mac) WHERE address_id=?', [s.online || 0, s.seen, online ? mac : null, addressId])
+                if (a.notifications && before.online !== null && Number(before.online) !== Number(s.online))
+                    transitions.push({ addressId, label: a.label || a.value, online: Boolean(s.online) })
             }
+            await db.query('UPDATE node SET last_report_at=UTC_TIMESTAMP() WHERE node_id=?', [n.node_id])
         })
-
-        if (node == null)
-            throw new Error('INVALID_NODE')
-
-        const model: NodeModel = req.body
-        const addresses = await addressRepo.find({
-            where: {
-                addressId: In(model.report.map(a => a.addressId)),
-                networkId: node.networkId,
-                deletedAt: IsNull(),
-                network: {
-                    deletedAt: IsNull()
-                }
+        for (const t of transitions) {
+            try {
+                if (t.online)
+                    await query("UPDATE alert SET resolved_at=UTC_TIMESTAMP() WHERE address_id=? AND source='address' AND resolved_at IS NULL", [t.addressId])
+                else
+                    await IntegrationService.alert('address', `Device offline: ${t.label}`, 'All fresh observations report offline', 'medium', n.group_id, { addressId: t.addressId, nodeId: n.node_id })
             }
-        })
-
-        for (let modelResponse of model.report) {
-            for (let address of addresses) {
-                if (modelResponse.addressId == address.addressId) {
-                    address.online = modelResponse.alive
-                    address.mac = modelResponse.mac
-                    address.lastReportAt = new Date(modelResponse.timestamp)
-                }
+            catch (e) {
+                console.error('Device notification failed', e)
             }
         }
-
-        await addressRepo.save(addresses)
-
-        node.lastReportAt = new Date()
-        node.address = req.ip || req.socket.remoteAddress || 'localhost'
-        await nodeRepo.save(node)
-    }
-
-    static getTokenFromRequest(req: Request) {
-        const token = req.headers['x-token']
-        return Array.isArray(token) ? token[0] : token || ''
     }
 }

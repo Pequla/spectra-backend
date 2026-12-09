@@ -1,110 +1,62 @@
-import dotenv from "dotenv";
-import type { Request, Response } from "express";
-import jwt from "jsonwebtoken";
-import { Equal, Like } from "typeorm";
-
-// Retrieve id from response
-export function retrieveIdFromPath(req: Request) {
-    const id = Number.parseInt(req.params.id);
-    if (!Number.isNaN(id))
-        return id;
-    return 0;
-}
-
-// Parse to number
-export function parseToNumber(value: any) {
-    const id = Number.parseInt(value);
-    if (!Number.isNaN(id))
-        return id;
-    return 0;
-}
-
-// Not found response
-export function notFoundResponse(res: Response, msg = 'NOT_FOUND') {
-    res.status(404).json({
-        message: msg,
-        timestamp: new Date()
-    });
-}
-
-// Error response
-export function sendErrorResponse(res: Response, code = 400, msg = "BAD_REQUEST") {
-    res.status(code).json({
-        message: msg,
-        timestamp: new Date()
-    });
-}
-
-export function sendError(res: Response, e: any) {
-    const status = {
-        UNAUTHORIZED: 401,
-        FORBIDDEN: 403,
-        NOT_FOUND: 404
-    }[e.message as 'UNAUTHORIZED' | 'FORBIDDEN' | 'NOT_FOUND'] ?? 500
-
-    res.status(status).json({
-        message: e.message,
-        timestamp: new Date()
-    })
-}
-
-// Validate if defined
-export function checkIfDefined(data: any, res: Response) {
-    if (data == undefined) {
-        notFoundResponse(res)
-        return;
+import type { Request, Response, NextFunction } from 'express'
+import jwt from 'jsonwebtoken'
+import { query } from './db'
+export class HttpError extends Error {
+    constructor(public status: number, message: string) {
+        super(message)
     }
-    return data;
 }
-
-// Search utils
-export function filter(search: string) {
-    const filter = search ?? "";
-    return Like(`%${filter}%`)
+export function fail(status: number, message: string): never {
+    throw new HttpError(status, message)
 }
-
-// Search utils for numbers
-export function filterNumber(search: string | number | undefined) {
-    const filter = parseInt(search as string, 10); // Convert to number if possible
-    if (isNaN(filter)) {
-        // If search is not a valid number, return an invalid operator (or handle differently)
-        return null;
+export function route(fn: (req: any, res: Response) => Promise<any>) {
+    return (req: Request, res: Response, next: NextFunction) => Promise.resolve(fn(req, res)).catch(next)
+}
+export function bearer(req: Request) {
+    return req.get('authorization')?.match(/^Bearer (.+)$/i)?.[1] || ''
+}
+export async function verifyUser(token: string, refresh = false) {
+    let claims: any
+    try {
+        claims = jwt.verify(token, process.env[refresh ? 'REFRESH_TOKEN_SECRET' : 'ACCESS_TOKEN_SECRET']!, { algorithms: ['HS256'] })
     }
-    return Equal(filter); // Use the Equal operator for numeric comparison
+    catch {
+        fail(401, 'INVALID_TOKEN')
+    }
+    if (claims.kind !== (refresh ? 'refresh' : 'access'))
+        fail(401, 'INVALID_TOKEN')
+    const [user] = await query('SELECT user_id, display_name, password FROM `user` WHERE user_id=? AND active=1 AND deleted_at IS NULL', [claims.id])
+    if (!user || claims.pv !== passwordVersion(user.password))
+        fail(401, 'INVALID_TOKEN')
+    return user
 }
-
-// Search utils
-export function splitFilter(search: string) {
-    const filter = search ?? "";
-    return filter.trim().split(/\s+/).map(part => Like(`%${part}%`));
-}
-
-// Auth
-dotenv.config();
-export function authenticateToken(req: Request, res: Response, next: Function) {
-    const publicPaths = [
-        '/api/user/login', '/api/user/refresh', '/api/node/heartbeat', '/api/node/retrieve-commands', '/api/node/command-reply'
-    ]
-
-    if (publicPaths.includes(req.path)) {
+import { createHash } from 'node:crypto'
+export const passwordVersion = (hash: string) => createHash('sha256').update(hash).digest('hex')
+export function authenticateToken(req: any, res: Response, next: NextFunction) {
+    verifyUser(bearer(req)).then(user => {
+        req.user = { id: user.user_id }
         next()
-        return
-    }
-
-    const authHeader = req.headers['authorization']
-    const token = authHeader && authHeader.split(' ')[1]
-
-    if (token == null) {
-        return sendErrorResponse(res, 401, 'NO_TOKEN_FOUND')
-    }
-
-    jwt.verify(token, process.env.ACCESS_TOKEN_SECRET as string, (err: any, user: any) => {
-        if (err) {
-            return sendErrorResponse(res, 403, 'INVALID_TOKEN')
-        }
-
-        //@ts-ignore
-        req.user = user
-        next()
-    })
+    }).catch(next)
+}
+export function id(value: any) {
+    const n = Number(value)
+    if (!Number.isSafeInteger(n) || n < 1)
+        fail(400, 'INVALID_ID')
+    return n
+}
+export function text(value: any, max = 255) {
+    if (typeof value !== 'string' || !value.trim() || value.length > max)
+        fail(400, 'INVALID_TEXT')
+    return value.trim()
+}
+export function flag(value: any) {
+    if (![true, false, 0, 1].includes(value))
+        fail(400, 'INVALID_BOOLEAN')
+    return Number(value)
+}
+export const scope = (alias: string) => `EXISTS (SELECT 1 FROM user_group ug JOIN \`group\` allowed_group ON allowed_group.group_id=ug.group_id WHERE ug.user_id=? AND ug.deleted_at IS NULL AND allowed_group.deleted_at IS NULL AND ug.group_id=${alias}.group_id)`
+export async function requireGroup(groupId: number, userId: number) {
+    const [row] = await query('SELECT g.group_id FROM `group` g WHERE g.group_id=? AND g.deleted_at IS NULL AND ' + scope('g'), [groupId, userId])
+    if (!row)
+        fail(404, 'NOT_FOUND')
 }
