@@ -14,9 +14,16 @@ if (process.env.ACCESS_TOKEN_SECRET!.length < 32 || process.env.REFRESH_TOKEN_SE
     throw Error('Use distinct JWT secrets of at least 32 characters')
 const app = express()
 app.disable('x-powered-by')
-const proxyHops = Number(process.env.TRUST_PROXY_HOPS || 0)
-if (Number.isInteger(proxyHops) && proxyHops > 0)
-    app.set('trust proxy', proxyHops)
+// Apache on the same server is trusted by default. For a separate proxy,
+// configure its exact address or CIDR in TRUST_PROXY_ADDRESSES.
+const proxyAddresses = (process.env.TRUST_PROXY_ADDRESSES || 'loopback').split(',').map(value => value.trim()).filter(Boolean)
+app.set('trust proxy', proxyAddresses)
+if (process.env.TRUST_PROXY_HOPS !== undefined && !process.env.TRUST_PROXY_ADDRESSES) {
+    const hops = Number(process.env.TRUST_PROXY_HOPS)
+    if (!Number.isInteger(hops) || hops < 0)
+        throw Error('Invalid TRUST_PROXY_HOPS')
+    app.set('trust proxy', hops)
+}
 const limits = new Map<string, {
     count: number
     expires: number
@@ -51,7 +58,13 @@ setInterval(() => {
             limits.delete(key)
 }, 60000).unref()
 app.use(cors({ origin: process.env.FRONTEND_ORIGIN || false }))
-app.use(express.json({ limit: '4mb' }))
+app.use(express.json({
+    limit: '4mb',
+    verify: (req, _res, buffer) => {
+        if (req.url?.split('?')[0].replace(/\/+$/, '').toLowerCase() === '/api/cctv/webhook')
+            Object.assign(req, { rawBody: Buffer.from(buffer) })
+    }
+}))
 app.use('/api', ApiRoute)
 app.use((_req, res) => res.status(404).json({ message: 'NOT_FOUND' }))
 app.use((err: any, _req: any, res: any, _next: any) => {
@@ -65,6 +78,6 @@ app.use((err: any, _req: any, res: any, _next: any) => {
     }
 })
 await AppDataSource.initialize()
-const server = app.listen(Number(process.env.SERVER_PORT || 5100), '0.0.0.0', () => console.log('Spectra backend ready'))
+const server = app.listen(Number(process.env.SERVER_PORT || 5100), process.env.SERVER_HOST || '127.0.0.1', () => console.log('Spectra backend ready'))
 TerminalService.attach(server)
 WorkerService.start()

@@ -12,7 +12,7 @@ This is a single-instance backend; do not run multiple replicas of the workers o
 5. For remote MySQL, configure `DATABASE_CA_FILE` with the trusted CA certificate and use a matching hostname. For a local DB, use `DATABASE_SOCKET_PATH` if appropriate. Do not enable untrusted RSA public-key retrieval.
 6. `bun install`, `bun run type-check`, `bun run start` (port 5100 by default). Use `bun run dev` for development.
 
-`TRUST_PROXY_HOPS` defaults to 0. Only set it to the exact trusted proxy hop count if the backend cannot be contacted directly by untrusted clients. `FRONTEND_ORIGIN` can allow a single separate frontend origin; same-origin deployment is recommended.
+The backend listens on `127.0.0.1` by default and trusts loopback reverse proxies. For a separate Apache server, set `SERVER_HOST` and `TRUST_PROXY_ADDRESSES` to the appropriate bind address and exact trusted proxy IP/CIDR, and restrict access to the backend port. `TRUST_PROXY_HOPS` remains an optional legacy override. Apache must set or append `X-Forwarded-For`; strip untrusted incoming forwarded headers at the edge. `FRONTEND_ORIGIN` can allow a single separate frontend origin; same-origin deployment is recommended.
 
 The database schema is authoritative; schema synchronization is disabled. SQL queries are parameterized and group restrictions are enforced by the backend. There is no administrator role or public group administration.
 
@@ -38,7 +38,7 @@ Returns HTTP 200 and e.g.:
 
 ## REST endpoints
 
-JWT bearer access token for all routes except login, refresh, public device status, node endpoints using `X-Token`, and CCTV webhook using `X-Token`.
+JWT bearer access token for all routes except login, refresh, public device status, node endpoints using `X-Token`, and Milestone webhook using `X-Hub-Signature-256`.
 
 | Method | Path | Purpose |
 | --- | --- | --- |
@@ -109,7 +109,7 @@ The old REST command polling node is intentionally incompatible with this protoc
 
 ## Milestone XProtect
 
-`POST /api/cctv/webhook`, `X-Token` = `variable[cctv.webhook.token]`. The initial normalized contract is:
+`POST /api/cctv/webhook`, `X-Hub-Signature-256: sha256=<base64 HMAC-SHA256 of raw request body>` using `variable[cctv.webhook.token]` as the key. Native Milestone Event.EventHeader is normalized; the original body is stored. A signed normalized payload is also supported:
 
 ```json
 {
@@ -122,7 +122,7 @@ The old REST command polling node is intentionally incompatible with this protoc
 }
 ```
 
-All accepted JSON is stored; normalized camera IDs/status are used for the global inventory. Status must be online/offline/error/unknown. Unrecognized payloads are stored without inventing camera status. Native XProtect 2023 R3 webhook fields and ability to set a custom header are not yet verified against a real sample. An adapter/configuration may be required. API access is not necessary for this initial webhook integration, but an inventory API would be needed to discover cameras with no events. Rotate the webhook token from the earlier schema before exposing production.
+All accepted JSON is stored; normalized camera IDs/status are used for the global inventory. Status must be online/offline/error/unknown. Unrecognized payloads are stored without inventing camera status. Native Milestone camera source FQID and event ID are parsed. Actual event names still require validation against live XProtect events; unrecognized names do not change camera state. API access is not necessary for this initial webhook integration, but an inventory API would be needed to discover cameras with no events. Rotate the webhook token from the earlier schema before exposing production.
 
 ## Dynamic settings
 

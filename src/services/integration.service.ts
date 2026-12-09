@@ -2,7 +2,8 @@ import { query, AppDataSource } from '../db'
 import { fail, text } from '../utils'
 import { NodeService } from './node.service'
 import { VariableService } from './variable.service'
-import { createHash, timingSafeEqual } from 'node:crypto'
+import { createHash } from 'node:crypto'
+import { verifyMilestoneSignature, normalizeMilestoneEvent } from '../models/milestone.model'
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const date = (value: any) => {
     const d = new Date(value)
@@ -50,12 +51,14 @@ export class IntegrationService {
             await db.query('INSERT INTO notification (alert_id) VALUES (?)', [r.insertId])
         })
     }
-    static async cctv(token: string, b: any) {
-        const v = await VariableService.all(), expected = v['cctv.webhook.token'] || ''
-        if (!expected || Buffer.byteLength(token) !== Buffer.byteLength(expected) || !timingSafeEqual(Buffer.from(token), Buffer.from(expected)))
-            fail(401, 'INVALID_TOKEN')
+    static async cctv(signature: string, b: any, rawBody: Buffer) {
+        const v = await VariableService.all(), token = v['cctv.webhook.token'] || ''
+        if (!verifyMilestoneSignature(token, signature, rawBody))
+            fail(401, 'INVALID_SIGNATURE')
         if (!b || typeof b !== 'object' || Array.isArray(b))
             fail(400, 'INVALID_EVENT')
+        const original = b
+        b = normalizeMilestoneEvent(b)
         const [system] = await query('SELECT cctv_system_id FROM cctv_system ORDER BY cctv_system_id LIMIT 1')
         const external = b.cameraId == null ? null : text(String(b.cameraId)), eventType = b.eventType == null ? null : text(String(b.eventType))
         const status = ['online', 'offline', 'error', 'unknown'].includes(b.status) ? b.status : 'unknown'
@@ -66,7 +69,7 @@ export class IntegrationService {
                 const r = await db.query('INSERT INTO cctv_camera (cctv_system_id,external_id,name,status,last_event_at) VALUES (?,?,?,?,?) ON DUPLICATE KEY UPDATE cctv_camera_id=LAST_INSERT_ID(cctv_camera_id),name=COALESCE(VALUES(name),name),status=IF(VALUES(last_event_at)>=last_event_at AND VALUES(status)<>\'unknown\',VALUES(status),status),last_event_at=GREATEST(last_event_at,VALUES(last_event_at))', [system.cctv_system_id, external, b.cameraName ? text(b.cameraName) : null, status, occurred])
                 cameraId = r.insertId
             }
-            return db.query('INSERT INTO cctv_event (cctv_system_id,cctv_camera_id,external_id,event_type,occurred_at,payload) VALUES (?,?,?,?,?,?) ON DUPLICATE KEY UPDATE cctv_event_id=LAST_INSERT_ID(cctv_event_id)', [system.cctv_system_id, cameraId, b.eventId ? text(String(b.eventId)) : null, eventType, occurred, JSON.stringify(b)])
+            return db.query('INSERT INTO cctv_event (cctv_system_id,cctv_camera_id,external_id,event_type,occurred_at,payload) VALUES (?,?,?,?,?,?) ON DUPLICATE KEY UPDATE cctv_event_id=LAST_INSERT_ID(cctv_event_id)', [system.cctv_system_id, cameraId, b.eventId ? text(String(b.eventId)) : null, eventType, occurred, JSON.stringify(original)])
         })
         if (status === 'offline' || status === 'error')
             await this.alert('cctv', `Camera ${external || 'unknown'} ${status}`, String(b.cameraName || external || 'Unknown camera'), 'high', null, { eventId: result.insertId })

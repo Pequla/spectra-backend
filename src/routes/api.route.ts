@@ -21,7 +21,7 @@ ApiRoute.post('/node/heartbeat', route(async (req, res) => {
     res.sendStatus(204)
 }))
 ApiRoute.post('/node/traffic', route(async (req, res) => res.json(await IntegrationService.traffic(req.get('x-token') || '', req.body))))
-ApiRoute.post('/cctv/webhook', route(async (req, res) => res.json(await IntegrationService.cctv(req.get('x-token') || '', req.body))))
+ApiRoute.post('/cctv/webhook', route(async (req, res) => res.json(await IntegrationService.cctv(req.get('x-hub-signature-256') || '', req.body, (req as any).rawBody))))
 ApiRoute.use(authenticateToken)
 ApiRoute.put('/user/password', route(async (req, res) => {
     await UserService.changePassword(req.user.id, req.body)

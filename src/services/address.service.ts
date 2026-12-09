@@ -22,7 +22,9 @@ export class AddressService {
         const data = camel(row)
         delete data.observedAt
         delete data.observedOnline
-        for (const key of ['tracking', 'verified', 'wol', 'notifications'])
+        delete data.verified
+        delete data.isVerified
+        for (const key of ['tracking', 'wol', 'notifications'])
             data[key] = Boolean(data[key])
         data.online = status === 'online'
         data.status = status
@@ -51,10 +53,10 @@ export class AddressService {
     }
     static async update(addressId: number, userId: number, body: any) {
         const old = await this.get(addressId, userId)
-        const columns = ['label', 'device', 'mac', 'note', 'tracking', 'verified', 'wol', 'notifications']
+        const columns = ['label', 'device', 'mac', 'note', 'tracking', 'wol', 'notifications']
         const keys = columns.filter(k => Object.hasOwn(body, k))
         const values = keys.map(k => {
-            if (['tracking', 'verified', 'wol', 'notifications'].includes(k))
+            if (['tracking', 'wol', 'notifications'].includes(k))
                 return flag(body[k])
             if (body[k] === null)
                 return null
