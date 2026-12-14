@@ -1,7 +1,7 @@
 import { query } from '../db'
 import { VariableService } from './variable.service'
 import { IntegrationService } from './integration.service'
-import { summarizeTraffic, trafficPrompt } from '../models/traffic.model'
+import { summarizeTraffic, trafficPrompt, trafficResponseSchema, parseTrafficResponse } from '../models/traffic.model'
 export class WorkerService {
     static busy = false
     static analysisBusy = false
@@ -74,19 +74,33 @@ export class WorkerService {
                 const { sources, findings, ...totals } = summarizeTraffic(Array.isArray(p?.flows) ? p.flows : [], r.packet_count, r.byte_count, r.started_at, r.ended_at)
                 return { ...totals, sources: sources.slice(0, 8), findings: findings.slice(0, 8), findingCount: findings.length }
             })
+            let aiMetadata: Record<string, unknown> = {}
             let severity = findings.length ? 'medium' : 'info', summary = findings.length ? `**Possible scanning:** ${findings.slice(0, 3).map(f => `${f.srcIp} (${f.hosts} hosts, ${f.ports} ports)`).join(', ')}. Verify the source and destination services.` : 'No configured rule triggered.', model: string | null = null, modelVersion: string | null = null, raw: string | null = null, aiError: string | null = null, result: any = { findings }
             if (v['analysis.enabled'] === 'true' && v['analysis.ollama.url']) {
                 model = v['analysis.ollama.model'] || 'gemma3:4b'
                 try {
-                    const response = await fetch(v['analysis.ollama.url'].replace(/\/$/, '') + '/api/generate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model, stream: false, format: 'json', options: { temperature: 0.1, num_predict: 384 }, prompt: trafficPrompt({ ...stats, sources: stats.sources.slice(0, 20) }, recent, flows) }), signal: AbortSignal.timeout(VariableService.number(v, 'analysis.timeout', 120, 1, 600) * 1000) })
+                    const response = await fetch(v['analysis.ollama.url'].replace(/\/$/, '') + '/api/generate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model, stream: false, format: trafficResponseSchema, think: false, options: { temperature: 0.1, num_ctx: VariableService.number(v, 'analysis.context', 4096, 2048, 32768), num_predict: VariableService.number(v, 'analysis.output.tokens', 256, 128, 2048) }, prompt: trafficPrompt({ ...stats, sources: stats.sources.slice(0, 20) }, recent, flows) }), signal: AbortSignal.timeout(VariableService.number(v, 'analysis.timeout', 120, 1, 600) * 1000) })
                     if (!response.ok)
                         throw Error(`Ollama HTTP ${response.status}`)
-                    const data: any = await response.json()
-                    raw = String(data.response || '').slice(0, 1000000)
-                    const ai = JSON.parse(raw)
-                    result = { findings, ai, recent }
-                    if (typeof ai.summary !== 'string' || !ai.summary.trim() || !['info', 'low', 'medium', 'high', 'critical'].includes(ai.severity))
-                        throw Error('Invalid AI analysis response')
+                    const envelope = await response.text()
+                    raw = envelope.slice(0, 1000000)
+                    let data: any
+                    try {
+                        data = JSON.parse(envelope)
+                    }
+                    catch {
+                        throw Error('Ollama HTTP response is not valid JSON')
+                    }
+                    raw = typeof data.response === 'string' ? data.response.slice(0, 1000000) : raw
+                    aiMetadata = { done: data.done, doneReason: data.done_reason, promptEvalCount: data.prompt_eval_count, evalCount: data.eval_count, totalDuration: data.total_duration }
+                    if (data.done_reason === 'length')
+                        throw Error(`AI output truncated (eval_count=${data.eval_count ?? 'unknown'})`)
+                    if (data.done === false)
+                        throw Error('Ollama returned an unfinished response')
+                    if (typeof data.response !== 'string')
+                        throw Error('Ollama response field is missing')
+                    const ai = parseTrafficResponse(raw)
+                    result = { findings, ai, recent, aiMetadata }
                     summary = ai.summary.trim().slice(0, 1200)
                     if (findings.length)
                         summary = '**Rule finding:** Unusual unicast fan-out requires review.\n\n' + summary
@@ -105,10 +119,10 @@ export class WorkerService {
                 }
                 catch (e: any) {
                     aiError = String(e.message).slice(0, 2000)
-                    result = { findings, aiError, recent }
+                    result = { findings, aiError, recent, aiMetadata }
                 }
             }
-            await query("UPDATE traffic_analysis SET status='completed',analysis_version='2',method=?,model=?,model_version=?,severity=?,summary=?,statistics=?,result=?,raw_response=?,error=?,duration_ms=?,completed_at=UTC_TIMESTAMP() WHERE traffic_analysis_id=?", [model && !aiError ? 'hybrid' : 'rules', model, modelVersion, severity, summary, JSON.stringify(stats), JSON.stringify(result), raw, aiError, Date.now() - start, a.traffic_analysis_id])
+            await query("UPDATE traffic_analysis SET status='completed',analysis_version='2.2',method=?,model=?,model_version=?,severity=?,summary=?,statistics=?,result=?,raw_response=?,error=?,duration_ms=?,completed_at=UTC_TIMESTAMP() WHERE traffic_analysis_id=?", [model && !aiError ? 'hybrid' : 'rules', model, modelVersion, severity, summary, JSON.stringify(stats), JSON.stringify(result), raw, aiError, Date.now() - start, a.traffic_analysis_id])
             if (['medium', 'high', 'critical'].includes(severity))
                 await IntegrationService.alert('traffic', 'Traffic anomaly requires review', summary, severity, a.group_id, { nodeId: a.node_id, analysisId: a.traffic_analysis_id })
         }
